@@ -65,26 +65,24 @@ public sealed class RegistryStateStore : IDisposable
             using var document = JsonDocument.Parse(bytes);
             if (!document.RootElement.TryGetProperty("contractFamily", out var family))
                 throw new InvalidDataException("Registry state has no contract family.");
-            if (family.GetString() == "hub_state_backup_v1")
+            if (HubArtifactStore.IsSupportedBackupFamily(family.GetString()))
             {
                 // Adopt the entire legacy artifact backup in the first combined commit.
                 // The operator must first export/adopt any still-live memory-only rows.
                 var legacy = JsonSerializer.Deserialize<HubArtifactStoreBackupPackage>(bytes, new JsonSerializerOptions(Json) { RespectRequiredConstructorParameters = false })
                     ?? throw new InvalidDataException("Empty artifact backup.");
-                ValidateArtifacts(legacy);
-                _committed = Encode(new Snapshot(Stable(legacy), new([], []), new([])));
+                _committed = Encode(new Snapshot(ValidateArtifacts(legacy), new([], []), new([])));
             }
             else
             {
                 var envelope = JsonSerializer.Deserialize<Envelope>(bytes, Json)
                     ?? throw new InvalidDataException("Empty Registry state.");
-                if (envelope.ContractFamily != "registry_state_v1" || envelope.SchemaVersion != 1 || envelope.Generation < 1)
+                if (envelope.ContractFamily != "registry_state_v1" || envelope.SchemaVersion is not (1 or 2) || envelope.Generation < 1)
                     throw new InvalidDataException("Unsupported Registry state schema or generation.");
                 byte[] payload = System.Text.Encoding.UTF8.GetBytes(envelope.Payload.GetRawText());
                 if (!string.Equals(envelope.Sha256, Convert.ToHexString(SHA256.HashData(payload)), StringComparison.Ordinal))
                     throw new InvalidDataException("Registry state checksum mismatch.");
-                Validate(Deserialize(payload));
-                _committed = payload;
+                _committed = Encode(Validate(Deserialize(payload)));
                 _generation = envelope.Generation;
             }
         }
@@ -153,7 +151,7 @@ public sealed class RegistryStateStore : IDisposable
             if (!payload.AsSpan().SequenceEqual(_committed))
             {
                 Validate(next);
-                if (_path is not null) Persist(payload, ref replaced);
+                if (_path is not null) Persist(payload, next.Artifacts.ContractFamily, ref replaced);
                 _committed = payload;
                 _generation++;
             }
@@ -179,10 +177,13 @@ public sealed class RegistryStateStore : IDisposable
         finally { _writing = false; }
     });
 
-    private void Persist(byte[] payload, ref bool replaced)
+    private void Persist(byte[] payload, string artifactFamily, ref bool replaced)
     {
         using var document = JsonDocument.Parse(payload);
-        var envelope = new Envelope("registry_state_v1", 1, checked(_generation + 1),
+        // Schema 2 is a forward fence: earlier combined-state readers reject it
+        // before restoring ordinal identities through their legacy head keys.
+        int schemaVersion = artifactFamily == HubArtifactStore.OrdinalRuntimeBackupFamily ? 2 : 1;
+        var envelope = new Envelope("registry_state_v1", schemaVersion, checked(_generation + 1),
             Convert.ToHexString(SHA256.HashData(payload)), document.RootElement);
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(envelope, Json);
         string temporary = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -218,21 +219,26 @@ public sealed class RegistryStateStore : IDisposable
     private static byte[] Encode(Snapshot snapshot) =>
         JsonSerializer.SerializeToUtf8Bytes(JsonSerializer.SerializeToElement(snapshot, Json), Json);
 
-    private static void Validate(Snapshot snapshot)
+    private static Snapshot Validate(Snapshot snapshot)
     {
-        ValidateArtifacts(snapshot.Artifacts);
+        var artifacts = ValidateArtifacts(snapshot.Artifacts);
         HubPublicationDraftService.ValidateState(snapshot.Drafts);
         PublicationWorkflowService.ValidateState(snapshot.Publications);
+        return snapshot with { Artifacts = artifacts };
     }
 
-    private static void ValidateArtifacts(HubArtifactStoreBackupPackage backup)
+    private static HubArtifactStoreBackupPackage ValidateArtifacts(HubArtifactStoreBackupPackage backup)
     {
-        if (backup is null || backup.ContractFamily != "hub_state_backup_v1" || backup.Artifacts is null ||
+        if (backup is null || !HubArtifactStore.IsSupportedBackupFamily(backup.ContractFamily) || backup.Artifacts is null ||
             backup.RuntimeBundleArtifacts is null || backup.RuntimeBundleHeads is null || backup.DeadLetters is null ||
             backup.Artifacts.Any(row => row is null || string.IsNullOrWhiteSpace(row.Id)) ||
             backup.Artifacts.Select(row => row.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != backup.Artifacts.Count)
             throw new InvalidDataException("Invalid Registry artifact snapshot.");
-        new HubArtifactStore().RestoreBackup(backup);
+        var store = new HubArtifactStore();
+        store.RestoreBackup(backup);
+        // Migrate in memory even before the artifact participant registers. A draft
+        // or publication commit must also fence imported ordinal runtime identities.
+        return Stable(store.ExportBackup());
     }
 
     private static HubArtifactStoreBackupPackage Stable(HubArtifactStoreBackupPackage backup) =>

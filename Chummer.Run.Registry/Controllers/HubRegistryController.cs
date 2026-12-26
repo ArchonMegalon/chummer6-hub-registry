@@ -222,6 +222,11 @@ public sealed class HubRegistryController : ControllerBase
             return BadRequest("SceneId is required.");
         }
 
+        if (!Enum.IsDefined(request.Head))
+        {
+            return BadRequest("Head must be a defined runtime bundle head.");
+        }
+
         if (string.IsNullOrWhiteSpace(request.SourceBundleVersion))
         {
             return BadRequest("SourceBundleVersion is required.");
@@ -321,6 +326,11 @@ public sealed class HubRegistryController : ControllerBase
         [FromRoute] string sceneId,
         [FromRoute] RuntimeBundleHeadKind head)
     {
+        if (!Enum.IsDefined(head))
+        {
+            return BadRequest("head must be a defined runtime bundle head.");
+        }
+
         if (string.IsNullOrWhiteSpace(sessionId))
         {
             return BadRequest("sessionId is required.");
