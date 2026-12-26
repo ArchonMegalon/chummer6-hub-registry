@@ -21,6 +21,12 @@ using System.Text.Json.Nodes;
 using RegistryReleaseChannelHeadProjection = Chummer.Hub.Registry.Contracts.ReleaseChannelHeadProjection;
 using RegistryOwner = Chummer.Hub.Registry.Contracts;
 
+if (args.Contains("--runtime-bundle-safety", StringComparer.Ordinal))
+{
+    await RegistryRuntimeBundleChecks.RunAsync();
+    return;
+}
+
 if (args.Contains("--draft-review-binding", StringComparer.Ordinal))
 {
     await RegistryDraftReviewChecks.RunAsync();
@@ -40,6 +46,7 @@ if (args.Contains("--audit-registry", StringComparer.Ordinal))
 }
 
 await RegistryDraftReviewChecks.RunAsync();
+await RegistryRuntimeBundleChecks.RunAsync();
 
 HubArtifactStore store = new();
 var releaseManifestRoot = Path.Combine(Path.GetTempPath(), "registry-release-channel", Guid.NewGuid().ToString("N"));

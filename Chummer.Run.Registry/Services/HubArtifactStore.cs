@@ -34,6 +34,9 @@ public interface IHubArtifactStore
 
 public sealed class HubArtifactStore : IHubArtifactStore
 {
+    internal const string LegacyBackupFamily = "hub_state_backup_v1";
+    internal const string OrdinalRuntimeBackupFamily = "hub_state_backup_v2";
+
     private sealed class HubArtifactInternal
     {
         public required string Id { get; init; }
@@ -102,7 +105,9 @@ public sealed class HubArtifactStore : IHubArtifactStore
 
     private readonly ConcurrentDictionary<string, HubArtifactInternal> _artifacts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, RuntimeBundleArtifactInternal> _runtimeBundleArtifacts = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, RuntimeBundleHeadInternal> _runtimeBundleHeads = new(StringComparer.OrdinalIgnoreCase);
+    // Session and scene identifiers are opaque, ordinal/case-sensitive components.
+    // Keep the tuple separate from its public family ID (and from artifact ID casing).
+    private readonly ConcurrentDictionary<(string SessionId, string SceneId, RuntimeBundleHeadKind Head), RuntimeBundleHeadInternal> _runtimeBundleHeads = new();
     private readonly ConcurrentQueue<PipelineDeadLetterEntry> _deadLetters = new();
     private readonly object _sync = new();
     private long _upsertCount;
@@ -137,6 +142,11 @@ public sealed class HubArtifactStore : IHubArtifactStore
 
     public RuntimeBundleIssueResponse IssueRuntimeBundle(RuntimeBundleIssueRequest request)
     {
+        if (!Enum.IsDefined(request.Head))
+        {
+            throw new ArgumentOutOfRangeException(nameof(request.Head), request.Head, "Unknown runtime bundle head.");
+        }
+
         var sessionId = request.SessionId.Trim();
         var sceneId = request.SceneId.Trim();
         var sourceBundleVersion = request.SourceBundleVersion.Trim();
@@ -146,7 +156,7 @@ public sealed class HubArtifactStore : IHubArtifactStore
         var visibility = NormalizeVisibility(request.Visibility);
         var trustTier = NormalizeTrustTier(request.TrustTier);
         var bundleFamilyId = ComposeRuntimeBundleFamilyId(sessionId, sceneId);
-        var headKey = ComposeRuntimeBundleHeadKey(bundleFamilyId, request.Head);
+        var headKey = (sessionId, sceneId, request.Head);
         var invalidationSignals = NormalizeList(request.InvalidationSignals);
         var includedEventTypes = NormalizeList(request.IncludedEventTypes);
         var supportedExchangeFormats = NormalizeList(request.SupportedExchangeFormats);
@@ -238,11 +248,15 @@ public sealed class HubArtifactStore : IHubArtifactStore
 
             if (previousArtifactId is not null && _artifacts.TryGetValue(previousArtifactId, out var previousArtifact))
             {
-                previousArtifact.State = HubArtifactState.Superseded;
-                previousArtifact.StateReason = $"Superseded by {artifact.Id} for {request.Head} head issuance.";
+                // Replacement lineage must not undo moderation or make retained content public.
+                if (previousArtifact.State is HubArtifactState.Active or HubArtifactState.Deprecated or HubArtifactState.Superseded)
+                {
+                    previousArtifact.State = HubArtifactState.Superseded;
+                    previousArtifact.StateReason = $"Superseded by {artifact.Id} for {request.Head} head issuance.";
+                    previousArtifact.LifecycleChangedAtUtc = artifact.CreatedAtUtc;
+                }
                 previousArtifact.SupersededByArtifactId = artifact.Id;
                 previousArtifact.UpdatedAtUtc = artifact.CreatedAtUtc;
-                previousArtifact.LifecycleChangedAtUtc = artifact.CreatedAtUtc;
             }
 
             var nextHead = new RuntimeBundleHeadInternal
@@ -330,8 +344,7 @@ public sealed class HubArtifactStore : IHubArtifactStore
 
     public RuntimeBundleHeadProjection? GetRuntimeBundleHead(string sessionId, string sceneId, RuntimeBundleHeadKind head)
     {
-        var familyId = ComposeRuntimeBundleFamilyId(sessionId.Trim(), sceneId.Trim());
-        var key = ComposeRuntimeBundleHeadKey(familyId, head);
+        var key = (sessionId.Trim(), sceneId.Trim(), head);
         return _runtimeBundleHeads.TryGetValue(key, out var runtimeHead)
             ? ToRuntimeBundleHeadProjection(runtimeHead)
             : null;
@@ -343,7 +356,8 @@ public sealed class HubArtifactStore : IHubArtifactStore
         var normalizedSceneId = sceneId.Trim();
         var familyId = ComposeRuntimeBundleFamilyId(normalizedSessionId, normalizedSceneId);
         var heads = _runtimeBundleHeads.Values
-            .Where(head => string.Equals(head.BundleFamilyId, familyId, StringComparison.Ordinal))
+            .Where(head => string.Equals(head.SessionId, normalizedSessionId, StringComparison.Ordinal)
+                && string.Equals(head.SceneId, normalizedSceneId, StringComparison.Ordinal))
             .OrderBy(head => head.Head)
             .Select(ToRuntimeBundleHeadProjection)
             .ToList();
@@ -574,42 +588,120 @@ public sealed class HubArtifactStore : IHubArtifactStore
                 RuntimeIssueIdempotentCount: Interlocked.Read(ref _runtimeIssueIdempotentCount),
                 LastRuntimeIssueReplayAtUtc: _lastRuntimeIssueReplayAtUtc,
                 InstallCount: Interlocked.Read(ref _installCount),
-                ReviewCount: Interlocked.Read(ref _reviewCount));
+                ReviewCount: Interlocked.Read(ref _reviewCount),
+                ContractFamily: RequiresOrdinalRuntimeFormat() ? OrdinalRuntimeBackupFamily : LegacyBackupFamily);
         }
     }
 
     public void RestoreBackup(HubArtifactStoreBackupPackage backup)
     {
-        if (!string.Equals(backup.ContractFamily, "hub_state_backup_v1", StringComparison.Ordinal))
+        if (!IsSupportedBackupFamily(backup.ContractFamily))
         {
-            throw new InvalidOperationException("Hub state backups must use contract family 'hub_state_backup_v1'.");
+            throw new InvalidOperationException("Unsupported Hub state backup contract family.");
         }
 
         lock (_sync)
         {
-            _artifacts.Clear();
+            // Validate and migrate off to the side. A legacy delimiter/case collision
+            // must fail closed without clearing a live store or inventing lineage.
+            var artifacts = new Dictionary<string, HubArtifactInternal>(StringComparer.OrdinalIgnoreCase);
             foreach (var snapshot in backup.Artifacts)
             {
-                _artifacts[snapshot.Id] = FromBackupArtifact(snapshot);
+                if (!artifacts.TryAdd(snapshot.Id, FromBackupArtifact(snapshot)))
+                {
+                    throw new InvalidDataException("Duplicate artifact identity in Hub state backup.");
+                }
             }
 
-            _runtimeBundleArtifacts.Clear();
+            var runtimeArtifacts = new Dictionary<string, RuntimeBundleArtifactInternal>(StringComparer.OrdinalIgnoreCase);
             foreach (var snapshot in backup.RuntimeBundleArtifacts)
             {
-                _runtimeBundleArtifacts[snapshot.ArtifactId] = FromBackupRuntimeBundleArtifact(snapshot);
+                var projection = FromBackupRuntimeBundleArtifact(snapshot);
+                if (!artifacts.TryGetValue(projection.ArtifactId, out var metadata)
+                    || metadata.Kind != HubArtifactKind.RuntimeBundle
+                    || !string.Equals(metadata.Version, ComposeRuntimeBundleArtifactVersion(projection.SourceBundleVersion, projection.Head), StringComparison.Ordinal)
+                    || !string.Equals(metadata.RuntimeFingerprint, projection.ProjectionFingerprint, StringComparison.Ordinal)
+                    || metadata.CreatedAtUtc != projection.IssuedAtUtc
+                    || !runtimeArtifacts.TryAdd(projection.ArtifactId, projection))
+                {
+                    throw new InvalidDataException("Invalid runtime bundle artifact identity in Hub state backup.");
+                }
             }
 
-            _runtimeBundleHeads.Clear();
+            foreach (var projection in runtimeArtifacts.Values)
+            {
+                if (projection.PreviousArtifactId is not null
+                    && (!runtimeArtifacts.TryGetValue(projection.PreviousArtifactId, out var previous)
+                        || (projection.SessionId, projection.SceneId, projection.Head) != (previous.SessionId, previous.SceneId, previous.Head)))
+                {
+                    throw new InvalidDataException("Ambiguous runtime bundle lineage in Hub state backup.");
+                }
+            }
+
+            // Check every retained chain, including ones not selected by a current head.
+            // Iteration avoids a stack overflow for long, otherwise valid histories.
+            var validatedLineage = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var projection in runtimeArtifacts.Values)
+            {
+                var lineage = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var current = projection;
+                while (!validatedLineage.Contains(current.ArtifactId))
+                {
+                    if (!lineage.Add(current.ArtifactId))
+                    {
+                        throw new InvalidDataException("Cyclic runtime bundle lineage in Hub state backup.");
+                    }
+                    if (current.PreviousArtifactId is null) break;
+                    current = runtimeArtifacts[current.PreviousArtifactId];
+                }
+                validatedLineage.UnionWith(lineage);
+            }
+
+            var runtimeHeads = new Dictionary<(string SessionId, string SceneId, RuntimeBundleHeadKind Head), RuntimeBundleHeadInternal>();
             foreach (var snapshot in backup.RuntimeBundleHeads)
             {
-                var key = ComposeRuntimeBundleHeadKey(snapshot.BundleFamilyId, ToLiveRuntimeBundleHeadKind(snapshot.Head));
-                _runtimeBundleHeads[key] = FromBackupRuntimeBundleHead(snapshot);
+                var head = FromBackupRuntimeBundleHead(snapshot);
+                var key = (head.SessionId, head.SceneId, head.Head);
+                if (!runtimeArtifacts.TryGetValue(head.CurrentArtifactId, out var projection)
+                    || key != (projection.SessionId, projection.SceneId, projection.Head)
+                    || !string.Equals(head.PreviousArtifactId, projection.PreviousArtifactId, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(head.CurrentVersion, artifacts[projection.ArtifactId].Version, StringComparison.Ordinal)
+                    || !string.Equals(head.SourceBundleVersion, projection.SourceBundleVersion, StringComparison.Ordinal)
+                    || !string.Equals(head.ProjectionFingerprint, projection.ProjectionFingerprint, StringComparison.Ordinal)
+                    || head.ProjectionVersion != projection.ProjectionVersion
+                    || head.Ready != projection.Ready
+                    || head.OfflineCapable != projection.OfflineCapable
+                    || !string.Equals(head.CollaborationMode, projection.CollaborationMode, StringComparison.Ordinal)
+                    || !SequenceEqual(head.SupportedExchangeFormats, projection.SupportedExchangeFormats)
+                    || head.IssuedAtUtc != projection.IssuedAtUtc
+                    || !runtimeHeads.TryAdd(key, head))
+                {
+                    throw new InvalidDataException("Ambiguous runtime bundle head in Hub state backup.");
+                }
+            }
+
+            // Materialize the remaining input before publishing any restored state.
+            var deadLetters = backup.DeadLetters.ToArray();
+            _artifacts.Clear();
+            foreach (var (id, artifact) in artifacts)
+            {
+                _artifacts[id] = artifact;
+            }
+            _runtimeBundleArtifacts.Clear();
+            foreach (var (id, projection) in runtimeArtifacts)
+            {
+                _runtimeBundleArtifacts[id] = projection;
+            }
+            _runtimeBundleHeads.Clear();
+            foreach (var (key, head) in runtimeHeads)
+            {
+                _runtimeBundleHeads[key] = head;
             }
 
             while (_deadLetters.TryDequeue(out _))
             {
             }
-            foreach (var deadLetter in backup.DeadLetters)
+            foreach (var deadLetter in deadLetters)
             {
                 _deadLetters.Enqueue(deadLetter);
             }
@@ -624,6 +716,28 @@ public sealed class HubArtifactStore : IHubArtifactStore
             Interlocked.Exchange(ref _installCount, backup.InstallCount);
             Interlocked.Exchange(ref _reviewCount, backup.ReviewCount);
         }
+    }
+
+    internal static bool IsSupportedBackupFamily(string? family) =>
+        family is LegacyBackupFamily or OrdinalRuntimeBackupFamily;
+
+    private bool RequiresOrdinalRuntimeFormat()
+    {
+        // Old readers key heads by a case-insensitive, unescaped family string. They
+        // must reject backups they could reinterpret, including retained history.
+        var families = new Dictionary<string, (string SessionId, string SceneId)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var projection in _runtimeBundleArtifacts.Values)
+        {
+            var tuple = (projection.SessionId, projection.SceneId);
+            if (projection.SessionId.Contains(':') || projection.SessionId.Contains('%')
+                || projection.SceneId.Contains(':') || projection.SceneId.Contains('%')
+                || (families.TryGetValue(projection.BundleFamilyId, out var previous) && previous != tuple))
+            {
+                return true;
+            }
+            families[projection.BundleFamilyId] = tuple;
+        }
+        return false;
     }
 
     private IEnumerable<HubArtifactInternal> FilterArtifacts(string? query, HubArtifactKind? kind, HubArtifactState? state, string? shelfAudience, Func<HubArtifactMetadata, bool>? canRead)
@@ -689,11 +803,33 @@ public sealed class HubArtifactStore : IHubArtifactStore
         return true;
     }
 
+    // Preserve ordinary public IDs while making delimiters and literal escape sequences
+    // injective. Never parse family IDs to recover identity: snapshots carry both fields.
     private static string ComposeRuntimeBundleFamilyId(string sessionId, string sceneId) =>
-        $"runtime-family:{sessionId}:{sceneId}";
+        $"runtime-family:{EscapeRuntimeBundleComponent(sessionId)}:{EscapeRuntimeBundleComponent(sceneId)}";
 
-    private static string ComposeRuntimeBundleHeadKey(string bundleFamilyId, RuntimeBundleHeadKind head) =>
-        $"{bundleFamilyId}::{head}";
+    private static string EscapeRuntimeBundleComponent(string value) =>
+        value.Replace("%", "%25", StringComparison.Ordinal).Replace(":", "%3A", StringComparison.Ordinal);
+
+    private static string RestoreRuntimeBundleFamilyId(string familyId, string sessionId, string sceneId, RuntimeBundleHeadKind head)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(sceneId)
+            || !string.Equals(sessionId, sessionId.Trim(), StringComparison.Ordinal)
+            || !string.Equals(sceneId, sceneId.Trim(), StringComparison.Ordinal)
+            || !Enum.IsDefined(head))
+        {
+            throw new InvalidDataException("Invalid runtime bundle tuple in Hub state backup.");
+        }
+
+        var canonical = ComposeRuntimeBundleFamilyId(sessionId, sceneId);
+        if (!string.Equals(familyId, canonical, StringComparison.Ordinal)
+            && !string.Equals(familyId, $"runtime-family:{sessionId}:{sceneId}", StringComparison.Ordinal))
+        {
+            throw new InvalidDataException("Runtime bundle family does not match its tuple in Hub state backup.");
+        }
+
+        return canonical;
+    }
 
     private static string ComposeRuntimeBundleArtifactVersion(string sourceBundleVersion, RuntimeBundleHeadKind head) =>
         $"{sourceBundleVersion}-{head.ToString().ToLowerInvariant()}";
@@ -870,7 +1006,7 @@ public sealed class HubArtifactStore : IHubArtifactStore
         new()
         {
             ArtifactId = snapshot.ArtifactId,
-            BundleFamilyId = snapshot.BundleFamilyId,
+            BundleFamilyId = RestoreRuntimeBundleFamilyId(snapshot.BundleFamilyId, snapshot.SessionId, snapshot.SceneId, ToLiveRuntimeBundleHeadKind(snapshot.Head)),
             SessionId = snapshot.SessionId,
             SceneId = snapshot.SceneId,
             Head = ToLiveRuntimeBundleHeadKind(snapshot.Head),
@@ -891,7 +1027,7 @@ public sealed class HubArtifactStore : IHubArtifactStore
     private static RuntimeBundleHeadInternal FromBackupRuntimeBundleHead(HubArtifactStoreRuntimeBundleHeadSnapshot snapshot) =>
         new()
         {
-            BundleFamilyId = snapshot.BundleFamilyId,
+            BundleFamilyId = RestoreRuntimeBundleFamilyId(snapshot.BundleFamilyId, snapshot.SessionId, snapshot.SceneId, ToLiveRuntimeBundleHeadKind(snapshot.Head)),
             SessionId = snapshot.SessionId,
             SceneId = snapshot.SceneId,
             Head = ToLiveRuntimeBundleHeadKind(snapshot.Head),

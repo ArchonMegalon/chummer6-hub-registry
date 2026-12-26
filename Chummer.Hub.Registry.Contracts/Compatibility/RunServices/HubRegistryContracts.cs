@@ -106,6 +106,7 @@ public sealed record HubArtifactManifest(
     IReadOnlyList<ArtifactVersionReference>? DependsOn = null,
     IReadOnlyDictionary<string, string>? Labels = null);
 
+[method: JsonConstructor]
 public sealed record HubArtifactMetadata(
     string Id,
     string Name,
